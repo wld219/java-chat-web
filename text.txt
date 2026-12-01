@@ -1,10 +1,14 @@
 Enhanced Java Chat System — Presentation Script
 
 Introduction
-Welcome. Today I am demonstrating the Enhanced Java Chat System, a web-based, multi-user chat application built with Java, PHP, HTML, CSS, and JavaScript. Users interact exclusively through a browser; no desktop client or Swing GUI is required.
+Welcome. Today I am demonstrating the Enhanced Java Chat System, a web-based, 
+multi-user chat application built with Java, PHP, HTML, CSS, and JavaScript. 
+Users interact exclusively through a browser; no desktop client or Swing GUI is required.
 
 1. Project Overview
-The project is a real-time, multi-user chat system designed for classroom or local demonstration purposes. Its primary purpose is to let multiple users connect through a web browser and chat in shared rooms or through private messages.
+The project is a real-time, multi-user chat system designed for classroom or local 
+demonstration purposes. Its primary purpose is to let multiple users connect through 
+a web browser and chat in shared rooms or through private messages.
 
 Key capabilities:
 - Multiple simultaneous users on one Java TCP server
@@ -14,32 +18,56 @@ Key capabilities:
 - Online-user list
 - Server acknowledgments and response-time tracking
 
-The architecture separates concerns: PHP handles username sessions and signing, a Java WebSocket bridge relays browser messages, and a Java TCP server manages users, rooms, routing, and message storage.
+The architecture separates concerns: PHP handles username sessions and signing, 
+a Java WebSocket bridge relays browser messages, and a Java TCP server manages users, 
+rooms, routing, and message storage.
 
 2. Technical Architecture and Concurrency
-The system uses a blocking, thread-per-connection model. Each active web client occupies approximately three client-specific Java threads across two JVMs:
+The system uses a blocking, thread-per-connection model. Each active web client 
+occupies approximately three client-specific Java threads across two JVMs:
 
-1. Bridge handler thread — reads messages from the browser via WebSocket and forwards them to the TCP server.
-2. Bridge reader thread (java-chat-to-web) — reads server responses from TCP and sends them back to the browser.
+1. Bridge handler thread — reads messages from the browser via WebSocket and 
+forwards them to the TCP server.
+2. Bridge reader thread (java-chat-to-web) — reads server responses from 
+TCP and sends them back to the browser.
 3. Server worker thread — handles the TCP connection on the ChatServer side.
 
-The TCP server uses a configurable fixed worker pool, defaulting to 128 workers (chat.maxClients property). This means the server can handle up to 128 concurrent TCP connections before queuing additional ones.
+The TCP server uses a configurable fixed worker pool, defaulting to 128 workers 
+(chat.maxClients property). This means the server can handle up to 128 concurrent 
+TCP connections before queuing additional ones.
 
 Why this approach?
-Blocking I/O was chosen deliberately for this classroom prototype because it is straightforward to understand, implement, debug, and demonstrate with a small group of users. Each direction of communication waits on a blocking read without busy polling, making the two-way relay explicit and easy to observe. The trade-off is linear thread growth with connections, which is acceptable for the intended small-group scope.
+Blocking I/O was chosen deliberately for this classroom prototype because it 
+is straightforward to understand, implement, debug, and demonstrate with a small group 
+of users. Each direction of communication waits on a blocking read without busy 
+polling, making the two-way relay explicit and easy to observe. The trade-off 
+is linear thread growth with connections, which is acceptable for the intended small-group scope.
 
-For example, benchmark testing showed successful operation with up to 100 simultaneous connected clients using approximately 300 client-specific threads across both Java processes, with low acknowledgment round-trip times.
+For example, benchmark testing showed successful operation with up to 
+100 simultaneous connected clients using approximately 300 client-specific threads 
+across both Java processes, with low acknowledgment round-trip times.
 
 3. Networking Implementation
 The project layers several networking concepts:
 
-TCP — The ChatServer listens on port 5555 and accepts raw TCP connections. Each client gets a dedicated socket. Messages are newline-delimited frames; the server reads until it encounters a newline, so split or combined TCP writes are handled correctly.
+TCP — The ChatServer listens on port 5555 and accepts raw TCP connections. 
+Each client gets a dedicated socket. Messages are newline-delimited frames; the server 
+reads until it encounters a newline, so split or combined TCP writes are handled correctly.
 
-Protocol encoding — Fields are encoded separately in Base64 and joined with TAB characters. TCP frames end with LF (CRLF is accepted). For example, a message might be encoded as three Base64 fields separated by tabs.
+Protocol encoding — Fields are encoded separately in Base64 and joined with TAB characters. 
+TCP frames end with LF (CRLF is accepted). For example, a message might be encoded as 
+three Base64 fields separated by tabs.
 
-WebSocket — The WebSocketBridge listens on port 8081. Browsers open a WebSocket connection to the bridge, which validates the HTTP upgrade, checks the exact origin (http://127.0.0.1:8000), and verifies a signed connection ticket issued by PHP. The bridge then relays messages bidirectionally between the browser's WebSocket and a TCP connection to the ChatServer.
+WebSocket — The WebSocketBridge listens on port 8081. Browsers open a WebSocket 
+connection to the bridge, which validates the HTTP upgrade, checks the exact origin 
+(http://127.0.0.1:8000), and verifies a signed connection ticket issued by PHP. 
+The bridge then relays messages bidirectionally between the browser's WebSocket and 
+a TCP connection to the ChatServer.
 
-HTTP — PHP serves the login page and chat interface over HTTP on port 8000. PHP maintains a session-based username and signs a username/timestamp ticket using HMAC-SHA256 with a shared secret. This ticket is passed to the WebSocket bridge for authentication.
+HTTP — PHP serves the login page and chat interface over HTTP on port 8000. 
+PHP maintains a session-based username and signs a username/timestamp ticket using 
+HMAC-SHA256 with a shared secret. This ticket is passed to the WebSocket bridge 
+for authentication.
 
 All services are intentionally limited to 127.0.0.1 for local testing only.
 
@@ -47,16 +75,22 @@ All services are intentionally limited to 127.0.0.1 for local testing only.
 Here is the step-by-step flow from start to finish:
 
 Step 1 — Start the services.
-Three processes run locally: the Java ChatServer on port 5555, the Java WebSocketBridge on port 8081, and the PHP development server on port 8000. All share a single randomly generated secret for ticket signing.
+Three processes run locally: the Java ChatServer on port 5555, the Java WebSocketBridge 
+on port 8081, and the PHP development server on port 8000. All share a single randomly 
+generated secret for ticket signing.
 
 Step 2 — Open the website.
-The user navigates to http://127.0.0.1:8000 in a browser. PHP presents a login page where the user chooses a username (1–20 letters, numbers, underscores, or hyphens).
+The user navigates to http://127.0.0.1:8000 in a browser. PHP presents a login page 
+where the user chooses a username (1–20 letters, numbers, underscores, or hyphens).
 
 Step 3 — Sign the ticket.
-PHP creates a signed ticket containing the username, a timestamp, and an HMAC-SHA256 signature. This ticket is embedded in the page as a WebSocket URL.
+PHP creates a signed ticket containing the username, a timestamp, and an HMAC-SHA256 
+signature. This ticket is embedded in the page as a WebSocket URL.
 
 Step 4 — Connect via WebSocket.
-The browser opens a WebSocket to the bridge at ws://127.0.0.1:8081/chat, passing the signed ticket. The bridge validates the ticket (within a 300-second clock window), establishes a TCP connection to the ChatServer, and the server sends a WELCOME frame.
+The browser opens a WebSocket to the bridge at ws://127.0.0.1:8081/chat, passing the 
+signed ticket. The bridge validates the ticket (within a 300-second clock window), establishes 
+a TCP connection to the ChatServer, and the server sends a WELCOME frame.
 
 Step 5 — Chat.
 The user can:
@@ -67,12 +101,20 @@ The user can:
 - Observe server acknowledgments with round-trip timing after each send
 
 Step 6 — Message flow.
-When a user sends a message, the browser sends it over WebSocket to the bridge. The bridge forwards it over TCP to the server. The server stores the message, routes it to recipients in the same room or the targeted private user, and sends an acknowledgment back with the request ID and round-trip time. The bridge relays the acknowledgment to the browser, which displays it.
+When a user sends a message, the browser sends it over WebSocket to the bridge. 
+The bridge forwards it over TCP to the server. The server stores the message, routes 
+it to recipients in the same room or the targeted private user, and sends an acknowledgment 
+back with the request ID and round-trip time. The bridge relays the acknowledgment to the 
+browser, which displays it.
 
 Step 7 — Disconnect.
-The user can leave their account or close the browser. Sockets close, the user is removed from the online list, and the server remains running for other users.
+The user can leave their account or close the browser. Sockets close, the user is removed 
+from the online list, and the server remains running for other users.
 
 Closing
-This system demonstrates real-time networking, multi-threaded concurrency, WebSocket bridging, and session-based authentication using only Java, PHP, and standard web technologies — with no external libraries required. It is designed as a local classroom prototype, not a public-facing service.
+This system demonstrates real-time networking, multi-threaded concurrency, WebSocket 
+bridging, and session-based authentication using only Java, PHP, and standard web 
+technologies — with no external libraries required. It is designed as a local classroom 
+prototype, not a public-facing service.
 
 Thank you.
