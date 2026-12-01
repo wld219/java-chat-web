@@ -1,12 +1,10 @@
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
+import javax.crypto.*;
+import javax.crypto.spec.*;
 import java.io.*;
 import java.net.*;
 import java.nio.ByteBuffer;
 import java.nio.charset.*;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
@@ -33,7 +31,6 @@ public final class WebSocketBridge {
 
     private void start() throws IOException {
         try (ServerSocket server = new ServerSocket()) {
-            // Local-only by default: put HTTPS/WSS reverse proxy in front before internet deployment.
             server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
             System.out.printf("WebSocket bridge listening on localhost:%d (origin %s)%n", port, origin);
             while (true) {
@@ -122,7 +119,8 @@ public final class WebSocketBridge {
                 if (f.opcode == 10) continue;
                 if (f.opcode != 1) break;
                 String line = strictUtf8(f.payload);
-                if (line.indexOf('\n') != -1 || line.indexOf('\r') != -1 || line.getBytes(StandardCharsets.UTF_8).length > LIMIT) break;
+                if (line.indexOf('\n') != -1 || line.indexOf('\r') != -1) break;
+                if (line.getBytes(StandardCharsets.UTF_8).length > LIMIT) break;
                 String[] decoded = Protocol.decode(line);
                 if (decoded.length == 0 || "HELLO".equals(decoded[0])) break;
                 serverOut.println(line);
@@ -160,11 +158,12 @@ public final class WebSocketBridge {
         String reason = switch(status) { case 400 -> "Bad Request"; case 403 -> "Forbidden"; case 404 -> "Not Found"; default -> "Service Unavailable"; };
         out.write(("HTTP/1.1 " + status + " " + reason + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").getBytes(StandardCharsets.US_ASCII)); out.flush();
     }
-    private record Frame(int opcode, byte[] payload) {}
+    private record Frame(boolean fin, int opcode, byte[] payload) {}
     private static Frame readFrame(InputStream in) throws IOException {
         int a = in.read(), b = in.read();
         if (a < 0 || b < 0) throw new EOFException();
-        if ((a & 0x80) == 0 || (a & 0x70) != 0 || (b & 0x80) == 0) throw new IOException("Unsupported frame");
+        boolean fin = (a & 0x80) != 0;
+        if ((a & 0x70) != 0 || (b & 0x80) == 0) throw new IOException("Unsupported frame");
         int op = a & 15;
         long len = b & 127;
         if (len == 126) len = ((long) readByte(in) << 8) | readByte(in);
@@ -178,7 +177,7 @@ public final class WebSocketBridge {
         byte[] p = in.readNBytes((int)len);
         if (p.length != len) throw new EOFException();
         for (int i = 0; i < p.length; i++) p[i] ^= mask[i % 4];
-        return new Frame(op, p);
+        return new Frame(fin, op, p);
     }
     private static int readByte(InputStream in) throws IOException { int n = in.read(); if (n == -1) throw new EOFException(); return n; }
     private static String strictUtf8(byte[] bytes) throws CharacterCodingException {

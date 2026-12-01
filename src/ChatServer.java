@@ -1,35 +1,27 @@
 import java.io.*;
 import java.net.*;
 import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
-import java.nio.charset.CharsetDecoder;
+import java.nio.charset.*;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 public final class ChatServer implements AutoCloseable {
     private static final int MAX_FRAME_BYTES = 16_384;
     private static final int SOCKET_READ_TIMEOUT_MS = 30_000;
     private static final int HISTORY_LIMIT = 20;
-    private static final int MAX_CLIENT_THREADS =
-    Integer.getInteger("chat.maxClients", 128);
 
+    private final String host;
     private final int port;
     private final HistoryStore history;
     private final ConcurrentHashMap<String, Session> online = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CopyOnWriteArraySet<Session>> rooms = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> roomNames = new ConcurrentHashMap<>();
-    private final ExecutorService clients = Executors.newFixedThreadPool(MAX_CLIENT_THREADS);
+    private final ExecutorService clients = Executors.newFixedThreadPool(
+            Integer.getInteger("chat.maxClients", 128));
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicLong processedMessages = new AtomicLong();
-    private final AtomicLong attemptedDeliveries = new AtomicLong();
-    private final AtomicLong successfulDeliveries = new AtomicLong();
-    private final AtomicLong detectedSendFailures = new AtomicLong();
     private ServerSocket listener;
 
     private static final ThreadLocal<CharsetDecoder> UTF8_DECODER = ThreadLocal.withInitial(() ->
@@ -38,12 +30,35 @@ public final class ChatServer implements AutoCloseable {
                     .onUnmappableCharacter(CodingErrorAction.REPORT));
 
     private static final CopyOnWriteArraySet<Session> EMPTY_ROOM = new CopyOnWriteArraySet<>();
+    private final Map<String, Command> commands = new HashMap<>();
+
+    @FunctionalInterface
+    private interface Command {
+        void execute(Session session, String[] args);
+    }
 
     public ChatServer(int port, Path storage) throws IOException {
+        this("127.0.0.1", port, storage);
+    }
+
+    public ChatServer(String host, int port, Path storage) throws IOException {
+        this.host = host;
         this.port = port;
         this.history = new HistoryStore(storage);
         rooms.put("lobby", new CopyOnWriteArraySet<>());
         roomNames.put("lobby", "lobby");
+        registerCommands();
+    }
+
+    private void registerCommands() {
+        commands.put("JOIN", this::handleJoin);
+        commands.put("SAY", this::handleSay);
+        commands.put("DM", this::handleDm);
+        commands.put("ROOMS", this::handleRooms);
+        commands.put("USERS", this::handleUsers);
+        commands.put("HISTORY", this::handleHistory);
+        commands.put("DMHISTORY", this::handleDmHistory);
+        commands.put("QUIT", this::handleQuit);
     }
 
     private static void log(String category, String message) {
@@ -56,8 +71,8 @@ public final class ChatServer implements AutoCloseable {
         }
         listener = new ServerSocket();
         listener.setReuseAddress(true);
-        listener.bind(new InetSocketAddress(port));
-        log("SERVER", "Listening on TCP port " + listener.getLocalPort());
+        listener.bind(new InetSocketAddress(host, port));
+        log("SERVER", "Listening on " + listener.getLocalSocketAddress());
         try {
             while (running.get()) {
                 Socket socket;
@@ -106,11 +121,12 @@ public final class ChatServer implements AutoCloseable {
 
     private void serve(Socket socket) {
         Session session = null;
-        try (socket;
-             BufferedInputStream input = new BufferedInputStream(socket.getInputStream());
-             PrintWriter output = new PrintWriter(
-                     new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true)) {
+        PrintWriter output = null;
+        try {
             socket.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
+            BufferedInputStream input = new BufferedInputStream(socket.getInputStream());
+            output = new PrintWriter(
+                    new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
             String hello = readFrame(input);
             if (hello == null) return;
             String[] init;
@@ -125,15 +141,12 @@ public final class ChatServer implements AutoCloseable {
                 return;
             }
             String userKey = key(init[1]);
-            if (online.containsKey(userKey)) {
-                output.println(Protocol.encode("ERROR", "Username already online."));
-                log("REJECT", "Duplicate username: " + init[1]);
-                return;
-            }
             session = new Session(init[1], socket, output);
             Session existing = online.putIfAbsent(userKey, session);
             if (existing != null) {
+                online.remove(userKey, session);
                 output.println(Protocol.encode("ERROR", "Username already online."));
+                session.close();
                 log("REJECT", "Duplicate username: " + init[1]);
                 return;
             }
@@ -160,7 +173,12 @@ public final class ChatServer implements AutoCloseable {
         } catch (RuntimeException e) {
             log("ERROR", "Client handler failed: " + e.getClass().getSimpleName());
         } finally {
-            if (session != null) disconnect(session);
+            if (session != null) {
+                disconnect(session);
+                session.close();
+            } else if (output != null) {
+                try { output.close(); } catch (Exception ignored) { }
+            }
         }
     }
 
@@ -169,20 +187,15 @@ public final class ChatServer implements AutoCloseable {
     private static boolean validRoom(String s) { return s.matches("[A-Za-z0-9_-]{1,30}"); }
     private static boolean validText(String s) { return !s.isBlank() && s.length() <= 2000; }
     private static boolean validRequestId(String s) { return s.matches("[A-Za-z0-9_-]{1,64}"); }
+    private static boolean validOptionalId(String[] c, boolean withId) {
+        return !withId || validRequestId(c[1]);
+    }
 
     private void dispatch(Session user, String[] c) {
         if (c.length == 0) { user.send("ERROR", "Empty command."); return; }
-        switch (c[0]) {
-            case "JOIN" -> handleJoin(user, c);
-            case "SAY" -> handleSay(user, c);
-            case "DM" -> handleDm(user, c);
-            case "ROOMS" -> handleRooms(user, c);
-            case "USERS" -> handleUsers(user, c);
-            case "HISTORY" -> handleHistory(user, c);
-            case "DMHISTORY" -> handleDmHistory(user, c);
-            case "QUIT" -> handleQuit(user, c);
-            default -> user.send("ERROR", "Unknown command. Try /help in the client.");
-        }
+        Command cmd = commands.get(c[0]);
+        if (cmd == null) { user.send("ERROR", "Unknown command."); return; }
+        cmd.execute(user, c);
     }
 
     private void handleJoin(Session user, String[] c) {
@@ -211,7 +224,7 @@ public final class ChatServer implements AutoCloseable {
         boolean withId = c.length == 3;
         String id = withId ? c[1] : "";
         String message = withId ? c[2] : c.length == 2 ? c[1] : "";
-        if ((c.length != 2 && c.length != 3) || (withId && !validRequestId(id)) || !validText(message)) {
+        if ((c.length != 2 && c.length != 3) || !validOptionalId(c, withId) || !validText(message)) {
             user.send("ERROR", "Message must have 1-2000 characters; optional ID must be 1-64 safe characters.");
             return;
         }
@@ -219,9 +232,8 @@ public final class ChatServer implements AutoCloseable {
         String displayRoom = roomNames.get(room);
         try {
             history.addRoom(room, user.name, message);
-            int sent = broadcast(room, "ROOM_MSG", displayRoom, user.name, message);
-            long number = processedMessages.incrementAndGet();
-            log("MESSAGE", "#" + number + " room=" + room + " from=" + user.name + " write-success=" + sent);
+            broadcast(room, "ROOM_MSG", displayRoom, user.name, message);
+            log("MESSAGE", "room=" + room + " from=" + user.name);
             if (withId) user.send("ACK", id, "SAY", "STORED");
         } catch (IOException e) {
             log("ERROR", "Room history save failed for " + user.name);
@@ -234,7 +246,7 @@ public final class ChatServer implements AutoCloseable {
         String id = withId ? c[1] : "";
         String targetName = withId ? c[2] : c.length == 3 ? c[1] : "";
         String message = withId ? c[3] : c.length == 3 ? c[2] : "";
-        if ((c.length != 3 && c.length != 4) || (withId && !validRequestId(id))
+        if ((c.length != 3 && c.length != 4) || !validOptionalId(c, withId)
                 || !validName(targetName) || !validText(message)) {
             user.send("ERROR", "Usage: DM [optional ID] USER MESSAGE");
             return;
@@ -243,12 +255,9 @@ public final class ChatServer implements AutoCloseable {
         if (target == null) { user.send("ERROR", "That user is not online."); return; }
         try {
             history.addPrivate(user.name, target.name, user.name, message);
-            int sent = user.send("DM_MSG", user.name, target.name, message) ? 1 : 0;
-            if (target != user && target.send("DM_MSG", user.name, target.name, message)) sent++;
-            attemptedDeliveries.addAndGet(2);
-            successfulDeliveries.addAndGet(sent);
-            long number = processedMessages.incrementAndGet();
-            log("MESSAGE", "#" + number + " DM from=" + user.name + " to=" + target.name + " write-success=" + sent);
+            user.send("DM_MSG", user.name, target.name, message);
+            if (target != user) target.send("DM_MSG", user.name, target.name, message);
+            log("MESSAGE", "DM from=" + user.name + " to=" + target.name);
             if (withId) user.send("ACK", id, "DM", "STORED");
         } catch (IOException e) {
             log("ERROR", "DM history save failed for " + user.name);
@@ -295,7 +304,7 @@ public final class ChatServer implements AutoCloseable {
     private void handleQuit(Session user, String[] c) {
         if (c.length != 1) { user.send("ERROR", "Usage: /quit"); return; }
         user.send("INFO", "Goodbye.");
-        try { user.socket.close(); } catch (IOException ignored) { }
+        user.close();
     }
 
     private void announce(String room, String message, Session except) {
@@ -303,13 +312,9 @@ public final class ChatServer implements AutoCloseable {
         for (Session s : targets) if (s != except) s.send("INFO", message);
     }
 
-    private int broadcast(String room, String... fields) {
+    private void broadcast(String room, String... fields) {
         CopyOnWriteArraySet<Session> targets = rooms.getOrDefault(room, EMPTY_ROOM);
-        int deliveredToSocket = 0;
-        for (Session s : targets) if (s.send(fields)) deliveredToSocket++;
-        attemptedDeliveries.addAndGet(targets.size());
-        successfulDeliveries.addAndGet(deliveredToSocket);
-        return deliveredToSocket;
+        for (Session s : targets) s.send(fields);
     }
 
     private void disconnect(Session user) {
@@ -340,45 +345,39 @@ public final class ChatServer implements AutoCloseable {
             rooms.values().forEach(Set::clear);
             rooms.clear();
         }
-        for (Session s : sessions) try { s.socket.close(); } catch (IOException ignored) { }
+        for (Session s : sessions) try { s.close(); } catch (Exception ignored) { }
         clients.shutdownNow();
         try { clients.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
         try { history.close(); } catch (IOException ignored) { }
     }
 
-    private final class Session {
-        final String name;
-        final Socket socket;
-        final PrintWriter out;
-        volatile String room = "lobby";
-        Session(String name, Socket socket, PrintWriter out) {
-            this.name = name;
-            this.socket = socket;
-            this.out = out;
-        }
-        synchronized boolean send(String... fields) {
-            if (socket.isClosed()) return false;
-            out.println(Protocol.encode(fields));
-            if (out.checkError()) {
-                detectedSendFailures.incrementAndGet();
-                log("SEND_ERROR", "Socket write failed for " + name);
-                try { socket.close(); } catch (IOException ignored) { }
-                return false;
-            }
-            return true;
-        }
-    }
-
     public static void main(String[] args) throws Exception {
+        String host = "127.0.0.1";
         int port = 5555;
         Path data = Path.of("data");
         for (int i = 0; i < args.length; i++) {
-            if (args[i].equals("--port") && i + 1 < args.length) port = Integer.parseInt(args[++i]);
-            else if (args[i].equals("--data") && i + 1 < args.length) data = Path.of(args[++i]);
-            else { System.err.println("Usage: java ChatServer [--port 5555] [--data data]"); return; }
+            switch (args[i]) {
+                case "--host" -> {
+                    if (i + 1 < args.length) host = args[++i];
+                    else { usage(); return; }
+                }
+                case "--port" -> {
+                    if (i + 1 < args.length) port = Integer.parseInt(args[++i]);
+                    else { usage(); return; }
+                }
+                case "--data" -> {
+                    if (i + 1 < args.length) data = Path.of(args[++i]);
+                    else { usage(); return; }
+                }
+                default -> { usage(); return; }
+            }
         }
-        ChatServer server = new ChatServer(port, data);
+        ChatServer server = new ChatServer(host, port, data);
         Runtime.getRuntime().addShutdownHook(new Thread(server::close));
         server.start();
+    }
+
+    private static void usage() {
+        System.err.println("Usage: java ChatServer [--host 127.0.0.1] [--port 5555] [--data data]");
     }
 }

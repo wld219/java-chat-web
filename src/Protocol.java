@@ -1,5 +1,5 @@
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
+import java.util.*;
 
 public final class Protocol {
     private Protocol() {}

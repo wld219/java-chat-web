@@ -11,7 +11,7 @@ function unb64(text) { const binary=atob(text); const bytes=Uint8Array.from(bina
 function encode(...fields) { return fields.map(b64).join('\t'); }
 function decode(frame) { return frame.split('\t').map(unb64); }
 function notice(text) { addLine(text, true); }
-function addLine(text, system=false) { const row=document.createElement('div'); row.className='bubble'+(system?' system':''); row.textContent=text; $('messages').append(row); $('messages').scrollTop=$('messages').scrollHeight; }
+function addLine(text, system=false) { const row=document.createElement('div'); row.className='bubble'+(system?' system':'')+' entering'; row.textContent=text; $('messages').append(row); $('messages').scrollTop=$('messages').scrollHeight; row.addEventListener('animationend',()=>row.classList.remove('entering'),{once:true}); }
 function setStatus(state) { connected = state === 'Connected'; $('connection').textContent=state; $('connection-dot').classList.toggle('connected',connected); $('message').disabled=!connected; $('send').disabled=!connected; }
 function send(...fields) { if(connected && socket.readyState === WebSocket.OPEN) { socket.send(encode(...fields)); return true; } return false; }
 function refreshList(element, names, kind) { const parent=$(element); 

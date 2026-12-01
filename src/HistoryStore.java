@@ -1,33 +1,17 @@
-import java.io.BufferedWriter;
-import java.io.IOException;
-import java.io.UncheckedIOException;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.Instant;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 public final class HistoryStore implements AutoCloseable {
     private final Path root;
     private final Map<Path, BufferedWriter> writers = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService flusher;
 
     public HistoryStore(Path root) throws IOException {
         this.root = root.toAbsolutePath();
         Files.createDirectories(this.root);
-        this.flusher = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "history-flusher");
-            t.setDaemon(true);
-            return t;
-        });
-        this.flusher.scheduleAtFixedRate(this::flushAll, 5, 5, TimeUnit.SECONDS);
     }
 
     private Path path(String type, String key) {
@@ -53,13 +37,7 @@ public final class HistoryStore implements AutoCloseable {
     }
 
     private void append(Path file, String sender, String text) throws IOException {
-        BufferedWriter w = writerFor(file);
-        w.write(Protocol.encode(Instant.now().toString(), sender, text));
-        w.newLine();
-    }
-
-    private BufferedWriter writerFor(Path file) {
-        return writers.computeIfAbsent(file, f -> {
+        BufferedWriter w = writers.computeIfAbsent(file, f -> {
             try {
                 return Files.newBufferedWriter(f, StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
@@ -67,31 +45,17 @@ public final class HistoryStore implements AutoCloseable {
                 throw new UncheckedIOException(e);
             }
         });
-    }
-
-    private void flushWriter(Path file) {
-        BufferedWriter w = writers.get(file);
-        if (w != null) {
-            try { w.flush(); } catch (IOException ignored) { }
-        }
-    }
-
-    private void flushAll() {
-        for (BufferedWriter w : writers.values()) {
-            try { w.flush(); } catch (IOException ignored) { }
-        }
+        w.write(Protocol.encode(Instant.now().toString(), sender, text));
+        w.newLine();
+        w.flush();
     }
 
     public List<String[]> room(String room, int count) throws IOException {
-        Path file = path("room", roomKey(room));
-        flushWriter(file);
-        return tail(file, count);
+        return tail(path("room", roomKey(room)), count);
     }
 
     public List<String[]> privateMessages(String a, String b, int count) throws IOException {
-        Path file = path("dm", dmKey(a, b));
-        flushWriter(file);
-        return tail(file, count);
+        return tail(path("dm", dmKey(a, b)), count);
     }
 
     private List<String[]> tail(Path file, int count) throws IOException {
@@ -112,9 +76,6 @@ public final class HistoryStore implements AutoCloseable {
     }
 
     @Override public void close() throws IOException {
-        flusher.shutdown();
-        try { flusher.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-        flushAll();
         List<IOException> errors = new ArrayList<>();
         for (BufferedWriter w : writers.values()) {
             try { w.close(); } catch (IOException e) { errors.add(e); }
