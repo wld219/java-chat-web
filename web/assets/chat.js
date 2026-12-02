@@ -42,4 +42,17 @@ $('new-room').onclick=()=>{const name=prompt('Room name (letters, numbers, _ or 
 $('refresh').onclick=()=>{send('ROOMS');send('USERS');};
 $('room-chat').onclick=()=>{privateWith=null;showChannel();send('HISTORY');};
 $('history').onclick=()=>privateWith?send('DMHISTORY',privateWith):send('HISTORY');
+const messagesEl=$('messages');
+messagesEl.setAttribute('tabindex','0');
+messagesEl.addEventListener('keydown',ev=>{
+  const step=messagesEl.clientHeight*0.8;
+  switch(ev.key){
+    case 'ArrowUp': messagesEl.scrollBy({top:-step,behavior:'smooth'});ev.preventDefault();break;
+    case 'ArrowDown': messagesEl.scrollBy({top:step,behavior:'smooth'});ev.preventDefault();break;
+    case 'PageUp': messagesEl.scrollBy({top:-messagesEl.clientHeight,behavior:'smooth'});ev.preventDefault();break;
+    case 'PageDown': messagesEl.scrollBy({top:messagesEl.clientHeight,behavior:'smooth'});ev.preventDefault();break;
+    case 'Home': messagesEl.scrollTop=0;ev.preventDefault();break;
+    case 'End': messagesEl.scrollTop=messagesEl.scrollHeight;ev.preventDefault();break;
+  }
+});
 connect();
